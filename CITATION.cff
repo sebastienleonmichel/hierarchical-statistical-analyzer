@@ -5,8 +5,7 @@ type: software
 authors:
   - family-names: "Terreau"
     given-names: "Sébastien"
-version: "5.2.0"
-date-released: "2026-10-23"
+version: "5.3.0"
 # Zenodo concept DOI: represents all versions of this software.
 doi: 10.5281/zenodo.19500564
 repository-code: "https://github.com/sebastienleonmichel/hierarchical-statistical-analyzer"
@@ -21,7 +20,8 @@ abstract: >-
   reduced or custom random-effects structures, equal-experiment marginal
   means in fixed-block mode, Satterthwaite Type III and contrast tests,
   planned-family Holm correction, response normalization and transforms,
-  and three-sheet Excel export with descriptive statistics and fit diagnostics.
+  and four-sheet Excel export with geometric mean intervals, fit diagnostics,
+  and within-replicate one-way ANOVAs.
 keywords:
   - "hierarchical statistics"
   - "linear mixed model"
