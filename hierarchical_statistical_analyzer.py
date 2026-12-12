@@ -1,9 +1,11 @@
-"""ZetaStats v5.2.0 — replicate-aware factorial linear mixed models.
+"""ZetaStats v5.3.0 — replicate-aware factorial linear mixed models.
 
 Author: Sébastien Terreau, 2026.
 Input: wide CSV/XLSX, one sample per Condition_treatment_replicateID column.
 Python provides the GUI/data handling. R's lme4/lmerTest provide REML fitting,
 Type III F tests and Satterthwaite contrast tests from ONE global model.
+SciPy provides t and F distributions for descriptive confidence intervals and
+ordinary one-way ANOVAs on raw observations within each replicate.
 
 Default two-factor model:
   response ~ condition * treatment + (1|replicate_id)
@@ -46,11 +48,14 @@ from tkinter import filedialog, messagebox, ttk
 
 import numpy as np
 import pandas as pd
+from scipy.stats import f as f_distribution
+from scipy.stats import t as t_distribution
 
-APP_VERSION = "v5.2.0"
+APP_VERSION = "v5.3.0"
 LMM_RESPONSE_TRANSFORMS = ("None", "log2", "ln", "log10")
+LOG_BASES = {"log2": 2.0, "ln": math.e, "log10": 10.0}
 EXPERIMENT_EFFECTS = ("random", "fixed")
-SHEET_NAMES = ("1_Descriptive_stats", "2_Variance_TypeIII", "3_Contrasts")
+SHEET_NAMES = ("1_Descriptive_stats", "2_Variance_TypeIII", "3_Contrasts", "4_ANOVA_by_replicate")
 REQUIRED_R_PACKAGES = ("lme4", "lmerTest", "jsonlite")
 
 
@@ -167,12 +172,8 @@ tryCatch({
       as.numeric(row[1,names(beta)])
   })
   names(cell_design) <- vapply(cells, function(cell) cell$id, character(1))
-  estimated_means <- lapply(cells, function(cell) list(id=cell$id,
-    EMM=as.numeric(crossprod(cell_design[[cell$id]], beta))))
-  contrast_rows <- lapply(cfg$contrasts, function(cc) {
-    L <- cell_design[[cc$B]] - cell_design[[cc$A]]
-    rr <- list(A=cc$A, B=cc$B, Estimate_B_minus_A=as.numeric(crossprod(L,beta)),
-               Status=status)
+  model_estimate <- function(L, test_name) {
+    rr <- list(Estimate=as.numeric(crossprod(L,beta)), Status=status)
     if (inference_ok) {
       ct <- tryCatch(lmerTest::contest1D(fit, L=L, ddf="Satterthwaite",
                  confint=TRUE, level=0.95), error=function(e) e)
@@ -185,11 +186,25 @@ tryCatch({
           rr$SE <- as.numeric(ct[["Std. Error"]]); rr$DenDF <- as.numeric(ct$df)
           rr$t <- as.numeric(ct[["t value"]]); rr$p_raw <- as.numeric(ct[["Pr(>|t|)"]])
           rr$CI95_low <- as.numeric(ct[["lower"]]); rr$CI95_high <- as.numeric(ct[["upper"]])
-          rr$Eta_squared_partial <- rr$t^2/(rr$t^2+rr$DenDF)
-        } else rr$Status <- "Inference withheld: invalid contrast test"
+        } else rr$Status <- paste("Inference withheld: invalid", test_name)
       }
     }
     rr
+  }
+  estimated_means <- lapply(cells, function(cell) {
+    rr <- model_estimate(cell_design[[cell$id]], "estimated mean")
+    rr$id <- cell$id
+    rr$EMM <- rr$Estimate
+    rr$Estimate <- NULL
+    rr
+  })
+  contrast_rows <- lapply(cfg$contrasts, function(cc) {
+    L <- cell_design[[cc$B]] - cell_design[[cc$A]]
+    rr <- model_estimate(L, "contrast test")
+    rr$Estimate_B_minus_A <- rr$Estimate
+    rr$Estimate <- NULL
+    if (!is.null(rr$t)) rr$Eta_squared_partial <- rr$t^2/(rr$t^2+rr$DenDF)
+    c(list(A=cc$A, B=cc$B), rr)
   })
   # NA tests still count in the planned family. Never shrink multiplicity after failures.
   ps <- vapply(contrast_rows, function(r) if(is.null(r$p_raw)) NA_real_ else r$p_raw, numeric(1))
@@ -334,14 +349,61 @@ def significance_symbol(p):
     return "ns"
 
 
-def summary_values(values):
+def backtransform_log(value, transform):
+    if value is None:
+        return np.nan
+    with np.errstate(over="ignore", under="ignore"):
+        result = float(np.exp(float(value) * math.log(LOG_BASES[transform])))
+    return result if math.isfinite(result) else np.nan
+
+
+def geometric_mean_statistics(values, include_interval):
+    stats = dict(
+        Geometric_mean=np.nan,
+        Geometric_mean_status="Undefined: nonpositive value(s)",
+        Geometric_mean_CI95_low=np.nan,
+        Geometric_mean_CI95_high=np.nan,
+        Geometric_mean_CI95_status="Unavailable: nonpositive value(s)",
+    )
+    if not (values > 0).all():
+        return stats
+
+    logs = np.log(values)
+    center = float(np.mean(logs))
+    estimate = backtransform_log(center, "ln")
+    if not math.isfinite(estimate) or estimate <= 0:
+        stats.update(
+            Geometric_mean_status="Unavailable: estimate exceeds numeric range",
+            Geometric_mean_CI95_status="Unavailable: estimate exceeds numeric range",
+        )
+        return stats
+    stats.update(Geometric_mean=estimate, Geometric_mean_status="OK")
+    if not include_interval:
+        stats["Geometric_mean_CI95_status"] = "See raw or normalized input rows"
+    elif len(values) < 2:
+        stats["Geometric_mean_CI95_status"] = "Unavailable: fewer than two values"
+    else:
+        log_se = float(np.std(logs, ddof=1)) / math.sqrt(len(values))
+        margin = float(t_distribution.ppf(0.975, len(values) - 1)) * log_se
+        lower = backtransform_log(center - margin, "ln")
+        upper = backtransform_log(center + margin, "ln")
+        if math.isfinite(lower) and lower > 0 and math.isfinite(upper):
+            stats.update(
+                Geometric_mean_CI95_low=lower,
+                Geometric_mean_CI95_high=upper,
+                Geometric_mean_CI95_status="OK",
+            )
+        else:
+            stats["Geometric_mean_CI95_status"] = "Unavailable: interval exceeds numeric range"
+    return stats
+
+
+def summary_values(values, *, include_geometric_interval=True):
     z = np.asarray(values, dtype=float)
     n = len(z)
     sd = float(np.std(z, ddof=1)) if n > 1 else np.nan
-    geometric = float(np.exp(np.mean(np.log(z)))) if n and (z > 0).all() else np.nan
     return dict(N=n, Mean=float(np.mean(z)), SEM=sd/math.sqrt(n), SD=sd,
-        Median=float(np.median(z)), Geometric_mean=geometric,
-        Geometric_mean_status="OK" if math.isfinite(geometric) else "Undefined: nonpositive value(s)")
+        Median=float(np.median(z)), **geometric_mean_statistics(z, include_geometric_interval))
 
 
 def descriptive_statistics(df, response_transform, normalized):
@@ -352,17 +414,54 @@ def descriptive_statistics(df, response_transform, normalized):
         scales.append((f"Model response ({response_transform})", "response"))
     rows = []
     for scale, column in scales:
+        include_geometric_interval = column != "response"
+        replicate_note = "Equal weight per replicate. SEM and SD describe the arithmetic replicate means."
+        sample_note = "Within-sample SEM describes variation among measurements in this sample."
+        if include_geometric_interval:
+            replicate_note += " The geometric-mean CI uses a t interval on the log of the arithmetic replicate means."
+            sample_note += " The geometric-mean CI assumes independent observations within this sample and describes within-sample precision."
         for (c,t), cell in df.groupby(["condition","treatment"], sort=True):
             replicate_means = cell.groupby("replicate_id")[column].mean()
             rows.append(dict(Scale=scale, Summary_level="Biological replicate means",
                 Condition=c, Treatment=t, Replicate_ID="All", N_replicates=len(replicate_means),
-                N_observations=len(cell), **summary_values(replicate_means),
-                Note="Equal weight per replicate; SEM and SD describe replicate means."))
+                N_observations=len(cell), **summary_values(replicate_means,
+                    include_geometric_interval=include_geometric_interval), Note=replicate_note))
             for r, sample in cell.groupby("replicate_id", sort=True):
                 rows.append(dict(Scale=scale, Summary_level="Within-sample observations",
                     Condition=c, Treatment=t, Replicate_ID=r, N_replicates=1,
-                    N_observations=len(sample), **summary_values(sample[column]),
-                    Note="Within-sample SEM describes measurement/cell variability, not biological precision."))
+                    N_observations=len(sample), **summary_values(sample[column],
+                        include_geometric_interval=include_geometric_interval), Note=sample_note))
+    return pd.DataFrame(rows)
+
+
+def model_adjusted_geometric_statistics(df, transform, normalized, means, model_status):
+    """Back-transform each fitted log-scale marginal mean and its own interval."""
+    scale = "Normalized input" if normalized else "Raw input"
+    rows = []
+    for (condition, treatment), cell in df.groupby(["condition", "treatment"], sort=True):
+        mean = means.get((condition, treatment), {})
+        estimate = backtransform_log(mean.get("EMM"), transform)
+        lower = backtransform_log(mean.get("CI95_low"), transform)
+        upper = backtransform_log(mean.get("CI95_high"), transform)
+        ci_status = mean.get("Status", model_status)
+        if ci_status == "OK" and not (math.isfinite(lower) and lower > 0 and math.isfinite(upper)):
+            lower = upper = np.nan
+            ci_status = "Unavailable: interval exceeds numeric range"
+        rows.append(dict(
+            Scale=scale,
+            Summary_level="Model-adjusted geometric mean",
+            Condition=condition,
+            Treatment=treatment,
+            Replicate_ID="All",
+            N_replicates=cell.replicate_id.nunique(),
+            N_observations=len(cell),
+            Geometric_mean=estimate,
+            Geometric_mean_status="OK" if math.isfinite(estimate) and estimate > 0 else ci_status,
+            Geometric_mean_CI95_low=lower,
+            Geometric_mean_CI95_high=upper,
+            Geometric_mean_CI95_status=ci_status,
+            Note=f"Back-transformed {transform} estimated marginal mean and individual Satterthwaite 95% CI from the global mixed model.",
+        ))
     return pd.DataFrame(rows)
 
 
@@ -533,6 +632,106 @@ def cell_label(cell):
     return f"{cell[0]} | {cell[1]}"
 
 
+REPLICATE_ANOVA_COLUMNS = [
+    "Section", "Replicate_ID", "Scale", "Groups_tested", "Contrast",
+    "Condition_A", "Treatment_A", "Condition_B", "Treatment_B",
+    "N_groups", "N_observations", "N_A", "N_B", "Mean_A", "Mean_B",
+    "Sum_sq_between", "Sum_sq_error", "Mean_sq_between", "Mean_sq_error",
+    "NumDF", "DenDF", "F", "Estimate_B_minus_A", "SE", "CI95_low", "CI95_high",
+    "t", "p_raw", "p_holm", "Holm_family_size", "Status", "Symbol", "Note",
+]
+
+
+def ordinary_one_way_anova(group_stats):
+    counts = group_stats["N"]
+    means = group_stats["Mean"]
+    n_groups = len(group_stats)
+    n_observations = int(counts.sum())
+    num_df = n_groups - 1
+    den_df = n_observations - n_groups
+    result = dict(N_groups=n_groups, N_observations=n_observations, NumDF=num_df, DenDF=den_df)
+    if num_df < 1:
+        return dict(result, Status="Inference withheld: fewer than two groups")
+    if den_df < 1:
+        return dict(result, Status="Inference withheld: no residual degrees of freedom")
+
+    # Singleton groups contribute zero residual sum of squares.
+    variances = group_stats["Variance"].where(counts > 1, 0.0)
+    with np.errstate(over="ignore", invalid="ignore"):
+        grand_mean = np.average(means, weights=counts)
+        between_ss = float(np.dot(counts, (means - grand_mean) ** 2))
+        error_ss = float(np.dot(counts - 1, variances))
+    if not (math.isfinite(between_ss) and math.isfinite(error_ss)):
+        return dict(result, Status="Inference withheld: nonfinite sums of squares")
+    between_ms, error_ms = between_ss / num_df, error_ss / den_df
+    result.update(Sum_sq_between=between_ss, Sum_sq_error=error_ss,
+        Mean_sq_between=between_ms, Mean_sq_error=error_ms)
+    if error_ms <= 0:
+        return dict(result, Status="Inference withheld: zero residual variance")
+
+    f_value = between_ms / error_ms
+    if not math.isfinite(f_value):
+        return dict(result, Status="Inference withheld: F exceeds numeric range")
+    return dict(result, F=f_value, p_raw=float(f_distribution.sf(f_value, num_df, den_df)), Status="OK")
+
+
+def replicate_anova_statistics(df, contrasts):
+    """Compare raw condition–treatment groups separately within each experiment."""
+    rows = []
+    for replicate, samples in df.groupby("replicate_id", sort=True):
+        summary = samples.groupby(["condition", "treatment"], sort=True)["value"].agg(
+            N="size", Mean="mean", Variance="var",
+        )
+        groups = summary.to_dict(orient="index")
+        omnibus = ordinary_one_way_anova(summary)
+        rows.append(dict(
+            Section="Omnibus", Replicate_ID=replicate, Scale="Raw input",
+            Groups_tested="; ".join(f"{cell_label(cell)} (n={stats['N']})" for cell, stats in groups.items()),
+            **omnibus,
+            Note="Ordinary one-way ANOVA of condition–treatment groups within this replicate. "
+                 "The test assumes independent observations, approximately normal residuals and common variance.",
+        ))
+
+        den_df = omnibus["DenDF"]
+        critical = float(t_distribution.ppf(0.975, den_df)) if omnibus["Status"] == "OK" else None
+        pairwise = []
+        for a, b in contrasts:
+            group_a = groups.get(a, {})
+            group_b = groups.get(b, {})
+            row = dict(
+                Section="Planned contrast", Replicate_ID=replicate, Scale="Raw input",
+                Contrast=f"{cell_label(a)} vs {cell_label(b)}",
+                Condition_A=a[0], Treatment_A=a[1], Condition_B=b[0], Treatment_B=b[1],
+                N_A=group_a.get("N", 0), N_B=group_b.get("N", 0),
+                Mean_A=group_a.get("Mean"), Mean_B=group_b.get("Mean"),
+                Holm_family_size=len(contrasts), Status=omnibus["Status"],
+                Note="B−A with a pooled ANOVA residual SE and an individual 95% CI. "
+                     "Holm adjustment is applied within this replicate across the planned pairwise comparisons.",
+            )
+            if not group_a or not group_b:
+                row["Status"] = "Unavailable: one or both groups absent in this replicate"
+            else:
+                estimate = group_b["Mean"] - group_a["Mean"]
+                row["Estimate_B_minus_A"] = estimate
+                if critical is not None:
+                    se = math.sqrt(omnibus["Mean_sq_error"]) * math.sqrt(1 / group_a["N"] + 1 / group_b["N"])
+                    statistic = estimate / se
+                    margin = critical * se
+                    row.update(SE=se, DenDF=den_df, t=statistic,
+                        CI95_low=estimate - margin, CI95_high=estimate + margin,
+                        p_raw=float(2 * t_distribution.sf(abs(statistic), den_df)))
+            pairwise.append(row)
+
+        # Unavailable comparisons retain their place in the planned Holm family.
+        tested = sorted((row for row in pairwise if "p_raw" in row), key=lambda row: row["p_raw"])
+        adjusted = 0.0
+        for rank, row in enumerate(tested):
+            adjusted = min(1.0, max(adjusted, (len(contrasts) - rank) * row["p_raw"]))
+            row.update(p_holm=adjusted, Symbol=significance_symbol(adjusted))
+        rows.extend(pairwise)
+    return pd.DataFrame(rows).reindex(columns=REPLICATE_ANOVA_COLUMNS)
+
+
 def format_results(df, backend, cell_ids, contrasts, transform, reference, divisor,
                    include_replicate_condition=True, include_replicate_treatment=True,
                    experiment_effect="random"):
@@ -554,14 +753,9 @@ def format_results(df, backend, cell_ids, contrasts, transform, reference, divis
             row[f"N_replicates_{letter}"] = sample.replicate_id.nunique()
             row[f"N_observations_{letter}"] = len(sample)
         if transform != "None":
-            base = {"ln":math.e,"log2":2.0,"log10":10.0}[transform]
             for source,target in (("Estimate_B_minus_A","Fold_change_B_over_A"),
                                   ("CI95_low","Fold_CI95_low"),("CI95_high","Fold_CI95_high")):
-                v = row.get(source)
-                if v is not None:
-                    with np.errstate(over="ignore"):
-                        fold = float(np.exp(float(v)*math.log(base)))
-                    row[target] = fold if math.isfinite(fold) else np.nan
+                row[target] = backtransform_log(row.get(source), transform)
         row["Symbol"] = significance_symbol(row.get("p_holm"))
         rows.append(row)
     contrast_df = pd.DataFrame(rows).reindex(columns=CONTRAST_COLUMNS)
@@ -609,6 +803,8 @@ def format_results(df, backend, cell_ids, contrasts, transform, reference, divis
         Holm_definition=f"Across all {len(contrasts)} selected contrasts; failed tests still count. Type III omnibus tests form a separate unadjusted table.",
         CI_definition="95% individual model confidence intervals; these intervals are not adjusted for multiplicity.",
         Descriptive_definition="Main rows summarize equally weighted biological replicate means. Separate within-sample rows describe observations.",
+        Geometric_mean_CI_definition="Descriptive intervals back-transform log-scale t intervals. Model-adjusted group intervals back-transform log-scale marginal mean intervals from the global LMM.",
+        Within_replicate_ANOVA="Ordinary ANOVA on raw condition–treatment groups within each replicate. Holm adjustment is applied separately within each replicate. The global LMM tests effects across experiments.",
         Residual_assumption="Gaussian residuals with common variance on the fitted scale; logs can help but do not guarantee this assumption.",
         Sample_definition="One condition × treatment × replicate column is one biological sample; technical measurements may be combined only explicitly.",
         Input_columns="; ".join(df.column.unique()),
@@ -665,30 +861,40 @@ def analyze(df_wide, mapping=None, contrasts=None, response_transform="None", no
         seen.add(key)
     df, divisor = prepare_response(df, response_transform, normalize_to)
     descriptive = descriptive_statistics(df,response_transform,normalize_to is not None)
+    replicate_anova = replicate_anova_statistics(df, contrasts)
+    fitted_means = {}
     try:
         backend,ids = run_r_model(df,contrasts,rscript,timeout,progress_callback,
             include_replicate_condition,include_replicate_treatment,experiment_effect)
         variance,results,notes = format_results(df,backend,ids,contrasts,response_transform,normalize_to,divisor,
             include_replicate_condition,include_replicate_treatment,experiment_effect)
+        backend_means = {row["id"]: row for row in backend["means"]}
+        fitted_means = {cell: backend_means[cell_id] for cell, cell_id in ids.items()}
     except (ValueError,RuntimeError,subprocess.TimeoutExpired) as error:
         variance,results,notes = failed_results(df,contrasts,response_transform,normalize_to,divisor,str(error),
             include_replicate_condition,include_replicate_treatment,experiment_effect)
-    return dict(descriptive=descriptive,variance=variance,contrasts=results,metadata=notes)
+    if response_transform != "None":
+        model_means = model_adjusted_geometric_statistics(
+            df, response_transform, normalize_to is not None, fitted_means, notes["Model_status"],
+        )
+        descriptive = pd.concat([descriptive, model_means], ignore_index=True)
+    return dict(descriptive=descriptive, variance=variance, contrasts=results,
+        replicate_anova=replicate_anova, metadata=notes)
 
 
 def export_workbook(analysis, path):
-    """Write exactly three sheets atomically; text from inputs cannot become formulas."""
+    """Write the four analysis sheets atomically and preserve input text as text."""
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
     path = Path(path)
     if path.suffix.lower() != ".xlsx":
-        raise ValueError("The three-sheet output must have the .xlsx extension.")
+        raise ValueError("The analysis workbook must have the .xlsx extension.")
     path.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.NamedTemporaryFile(suffix=".xlsx",dir=path.parent,delete=False) as temp:
         temporary = Path(temp.name)
     try:
         with pd.ExcelWriter(temporary,engine="openpyxl") as writer:
-            for key,sheet in zip(("descriptive","variance","contrasts"),SHEET_NAMES):
+            for key,sheet in zip(("descriptive","variance","contrasts","replicate_anova"),SHEET_NAMES):
                 table = analysis[key]
                 table.to_excel(writer,sheet_name=sheet,index=False)
                 ws = writer.sheets[sheet]
@@ -704,7 +910,7 @@ def export_workbook(analysis, path):
                     for cell in column[1:]:
                         if isinstance(cell.value,str):
                             cell.data_type="s"
-                        if name in ("Note","Status"):
+                        if name in ("Note", "Status", "Groups_tested") or name.endswith("_status"):
                             cell.alignment=Alignment(wrap_text=True,vertical="top")
                             lines=max(1,math.ceil(len(str(cell.value or ""))/43))
                             ws.row_dimensions[cell.row].height=max(ws.row_dimensions[cell.row].height or 15,min(150,15*lines))
@@ -833,7 +1039,12 @@ class HierarchicalStatisticalAnalyzerGUI(tk.Tk):
         self.update_button.pack(side="left",padx=(0,15))
         for text,value in (("Select all",True),("Clear all",False)):
             ttk.Button(toolbar,text=text,command=lambda v=value:self._set_contrasts(v)).pack(side="left",padx=5)
-        ttk.Label(self.tab_contrasts,text="All selected B − A contrasts come from one model fitted to every included condition and treatment. Holm applies to the selected family.",wraplength=1100).pack(anchor="w",padx=20,pady=5)
+        ttk.Label(
+            self.tab_contrasts,
+            text=("Selected B − A contrasts are reported for the global mixed model and for the raw-data ANOVA "
+                  "in each replicate. Holm adjustment uses the selected comparisons within each analysis."),
+            wraplength=1100,
+        ).pack(anchor="w",padx=20,pady=5)
         self.contrast_scroll=ScrollableFrame(self.tab_contrasts);self.contrast_scroll.pack(fill="both",expand=True,padx=20,pady=10)
         self.contrast_frame=self.contrast_scroll.scrollable_frame
 
@@ -970,8 +1181,8 @@ class HierarchicalStatisticalAnalyzerGUI(tk.Tk):
             messagebox.showerror("Analysis setup",str(error));return
         suffix="" if include_condition and include_treatment else "-reduced" if not include_condition and not include_treatment else "-custom"
         if experiment_effect == "fixed":suffix+="-fixed-blocks"
-        suggested=f"{self.input_path.stem}_zetastats-v5{suffix}-analysis.xlsx"
-        path=filedialog.asksaveasfilename(title="Save three-sheet analysis",initialdir=self.input_path.parent,
+        suggested=f"{self.input_path.stem}_zetastats-{APP_VERSION}{suffix}-analysis.xlsx"
+        path=filedialog.asksaveasfilename(title="Save analysis workbook",initialdir=self.input_path.parent,
             initialfile=suggested,defaultextension=".xlsx",filetypes=[("Excel workbook","*.xlsx")])
         if not path:return
         if Path(path).resolve()==self.input_path.resolve():
@@ -989,7 +1200,7 @@ class HierarchicalStatisticalAnalyzerGUI(tk.Tk):
                 progress_callback=lambda msg:self.worker_queue.put(("status",msg)),
                 include_replicate_condition=include_condition,include_replicate_treatment=include_treatment,
                 experiment_effect=experiment_effect)
-            self.worker_queue.put(("status","Saving descriptive statistics, variance/Type III tests and contrasts..."))
+            self.worker_queue.put(("status","Saving the four analysis sheets..."))
             export_workbook(results,path);self.worker_queue.put(("done",results,path))
         except Exception as error:self.worker_queue.put(("error",str(error)))
 
@@ -1008,10 +1219,14 @@ class HierarchicalStatisticalAnalyzerGUI(tk.Tk):
                     _,analysis,path=message;self._set_busy(False)
                     status=analysis["metadata"]["Model_status"]
                     self.status_var.set(f"Saved {path} — {status}")
-                    columns=["Contrast","Estimate_B_minus_A","DenDF","p_raw","p_holm","Eta_squared_partial","Status","Symbol"]
+                    effect_columns = ["Estimate_B_minus_A", "CI95_low", "CI95_high"]
+                    if analysis["metadata"]["Response_transform"] != "None":
+                        effect_columns += ["Fold_change_B_over_A", "Fold_CI95_low", "Fold_CI95_high"]
+                    columns = ["Contrast", *effect_columns, "DenDF", "p_raw", "p_holm", "Eta_squared_partial", "Status", "Symbol"]
                     self.output.insert(tk.END,f"{APP_VERSION}\n{path}\nExperiment effect: {analysis['metadata']['Experiment_effect']}\nRandom-effects structure: {analysis['metadata']['Random_effects_structure']}\nModel: {analysis['metadata']['Model_formula']}\nModel status: {status}\n\n"+analysis["contrasts"][columns].to_string(index=False))
-                    if status=="OK":messagebox.showinfo("Analysis saved",f"Three-sheet workbook saved:\n{path}")
-                    else:messagebox.showwarning("Results saved; inference withheld",f"{status}\n\nDescriptive statistics and fit details are saved in:\n{path}")
+                    if status=="OK":messagebox.showinfo("Analysis saved",f"Four-sheet workbook saved:\n{path}")
+                    else:messagebox.showwarning("Global model inference unavailable",
+                        f"{status}\n\nDescriptive statistics, within-replicate ANOVA and fit details are saved in:\n{path}")
                     self.after_idle(self.focus_force)
                     return
         except queue.Empty:pass
@@ -1026,7 +1241,7 @@ class HierarchicalStatisticalAnalyzerGUI(tk.Tk):
 def main(argv=None):
     parser=argparse.ArgumentParser(description=f"ZetaStats {APP_VERSION}: global factorial mixed models")
     parser.add_argument("--input",type=Path,help="Wide CSV/XLSX; omit to open the GUI")
-    parser.add_argument("--output",type=Path,help="Three-sheet XLSX output")
+    parser.add_argument("--output",type=Path,help="Four-sheet XLSX output")
     parser.add_argument("--transform",choices=LMM_RESPONSE_TRANSFORMS,default="None")
     parser.add_argument("--random-effects",choices=("full","reduced"),default="full",
         help="Random-effects preset (default: full); reduced retains experiment and biological sample effects")
@@ -1054,7 +1269,7 @@ def main(argv=None):
         app.mainloop();return 0
     suffix="" if include_condition and include_treatment else "-reduced" if not include_condition and not include_treatment else "-custom"
     if args.experiment_effect == "fixed":suffix+="-fixed-blocks"
-    output=args.output or args.input.with_name(f"{args.input.stem}_zetastats-v5{suffix}-analysis.xlsx")
+    output=args.output or args.input.with_name(f"{args.input.stem}_zetastats-{APP_VERSION}{suffix}-analysis.xlsx")
     if output.resolve()==args.input.resolve():parser.error("Output cannot overwrite the input file.")
     df=read_input(args.input,0 if args.sheet=="0" else args.sheet)
     results=analyze(df,response_transform=args.transform,
