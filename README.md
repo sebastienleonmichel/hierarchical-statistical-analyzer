@@ -2,11 +2,17 @@
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.19500564.svg)](https://doi.org/10.5281/zenodo.19500564)
 
-GUI and command-line tool for hierarchical, replicate-aware analysis of biological measurements. **Current version: 5.2.0**, displayed as **ZetaStats v5.2.0** in the application.
+GUI and command-line tool for hierarchical, replicate-aware analysis of biological measurements. **Current version: 5.3.0**, displayed as **ZetaStats v5.3.0** in the application.
 
 Python handles input, mapping, the interface, and Excel export. R's **lme4**, **lmerTest**, and **jsonlite** provide one global linear mixed model, fitted by REML, with Satterthwaite degrees of freedom for Type III F tests and planned contrast t tests.
 
-## What's new in v5.2.0
+## What's new in v5.3.0
+
+- A fourth worksheet reports one-way ANOVAs and selected contrasts for each experiment using raw observations.
+- Descriptive summaries include 95% confidence intervals for geometric means. Log-scale fits also report back-transformed marginal means and their individual intervals when available.
+- SciPy is now required. Run `python -m pip install -r requirements.txt` when upgrading.
+
+### Features introduced in v5.2.0
 
 - Choose **random experiment effects** (the default) or **fixed experiment blocks** independently of the Full, Reduced, or Custom random-effects structure.
 - Fixed blocks replace `(1 | replicate_id)` with `+ replicate_id`; biological sample random intercepts and the selected optional replicate × factor terms remain.
@@ -14,7 +20,7 @@ Python handles input, mapping, the interface, and Excel export. R's **lme4**, **
 - GUI controls, the CLI `--experiment-effect random|fixed` option, and the Python API `experiment_effect` argument use the same global-model workflow.
 - Exports record the experiment choice, its interpretation, the exact formula, and the definition of estimated marginal means, including when inference is withheld. Fixed-block output filenames include `-fixed-blocks`.
 
-Choose both the experiment effect and the random-effects structure for the experimental design before interpreting results. Changing these choices can change estimates, degrees of freedom, and p-values; v5.2.0 does not select a simpler model automatically after a singular or failed fit.
+Choose both the experiment effect and the random-effects structure for the experimental design before interpreting results. Changing these choices can change estimates, degrees of freedom, and p-values; v5.3.0 does not select a simpler model automatically after a singular or failed fit.
 
 ### Features introduced in v5.1.0
 
@@ -46,7 +52,7 @@ cd hierarchical-statistical-analyzer
 python -m pip install -r requirements.txt
 ```
 
-The Python dependencies are NumPy, pandas, and openpyxl. SciPy and statsmodels are no longer used. Tkinter is included with many Python installations; install the Tk package for your Python distribution if needed.
+The Python dependencies are NumPy, pandas, SciPy, and openpyxl. Tkinter is included with many Python installations; install the Tk package for your Python distribution if needed.
 
 Install [R](https://cran.r-project.org/) separately, then install the backend packages from an R console:
 
@@ -126,7 +132,7 @@ The design must include at least two condition–treatment combinations, every c
 
 Fits use REML with sum contrasts. Type III fixed-effect F tests and planned B-minus-A contrast t tests use Satterthwaite degrees of freedom from **lmerTest**. All included observations inform the same fit, even when only a subset of contrasts is selected.
 
-Holm adjustment applies across **all selected contrasts**, including failed tests in the planned family size. Type III omnibus tests are reported separately with unadjusted p-values. The 95% contrast confidence intervals are individual intervals and are not adjusted for multiplicity.
+For the global mixed model, Holm adjustment applies across **all selected contrasts**, including failed tests in the planned family size. Type III omnibus tests are reported separately with unadjusted p-values. The 95% contrast confidence intervals are individual intervals and are not adjusted for multiplicity.
 
 Singular or boundary variance fits, convergence failures, invalid covariance, and invalid individual tests withhold the corresponding inferential results. Descriptive output and available fit details remain visible with an explicit status. No simpler model is substituted automatically.
 
@@ -180,6 +186,11 @@ Every exported workbook contains exactly these sheets:
 | `1_Descriptive_stats` | Equally weighted biological replicate means and separate within-sample summaries; raw, normalized, and transformed scales as applicable |
 | `2_Variance_TypeIII` | Type III tests (including experiment blocks in fixed mode), random/residual variance components, conditional residual summaries, model status, experiment-effect choice, selected random-effects structure and exact formula, estimated-mean definition, settings, warnings, and R/package versions |
 | `3_Contrasts` | Model estimated means, B-minus-A estimates, SE, individual 95% CI, Satterthwaite t/df, raw and Holm p-values, effect summaries, sample counts, status, and significance symbols |
+| `4_ANOVA_by_replicate` | One-way F tests on raw condition × treatment groups and selected B-minus-A comparisons with pooled residual SE, individual 95% intervals and separate Holm adjustment per replicate |
+
+Use sheet 4 to examine differences **within each experiment**. These tests assume independent observations, approximately normal residuals and equal variances. For evidence across biological replicates, use the global mixed model on sheets 2 and 3. A within-experiment result can still appear when mixed-model inference is withheld.
+
+For positive raw or normalized values, descriptive geometric-mean intervals use a t interval on the log scale. The biological summary uses one arithmetic mean per replicate. Within-sample intervals use individual measurements and describe precision within that sample.
 
 Main descriptive SD and SEM summarize biological replicate means. Within-sample SD and SEM describe measurement variability, not biological precision. Geometric means are undefined when their input values are nonpositive.
 
